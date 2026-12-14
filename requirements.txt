@@ -1,4 +1,4 @@
-﻿Flask
+Flask
 Werkzeug
 psycopg[binary]==3.3.10
 python-dotenv==1.2.4

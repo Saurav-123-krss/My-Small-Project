@@ -1,12 +1,23 @@
-from flask import Flask, render_template, request, url_for, redirect
-from werkzeug.utils import secure_filename
 import os
-import sqlite3
+import psycopg
 from datetime import datetime
+from werkzeug.security import generate_password_hash, check_password_hash
+
+from flask import Flask, render_template, request, url_for, redirect, send_from_directory
+from werkzeug.utils import secure_filename
+from dotenv import load_dotenv
+load_dotenv()
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-UPLOAD_FOLDER = os.path.join(BASE_DIR, "static", "uploads")
-DB_PATH = os.path.join(BASE_DIR, "database.db")
+UPLOAD_FOLDER = "/tmp/passport_uploads"
+
+#Database configuration
+DATABASE_URL = os.environ.get("DATABASE_URL")
+
+def get_db_connection():
+    if not DATABASE_URL:
+        raise RuntimeError("DATABASE_URL environment variable is not set")
+    return psycopg.connect(DATABASE_URL)
 
 app = Flask(__name__)
 app.config["UPLOAD_FOLDER"] = UPLOAD_FOLDER
@@ -21,72 +32,90 @@ PAGE_SIZES = {
     "5x7": {"width_mm": 127, "height_mm": 178},
 }
 
-
-def init_db():
-    conn = sqlite3.connect(DB_PATH)
-    cur = conn.cursor()
-    cur.execute(
-        """
-        CREATE TABLE IF NOT EXISTS visits (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            visited_at TEXT NOT NULL
-        )
-        """
-    )
-    cur.execute(
-        """
-        CREATE TABLE IF NOT EXISTS users (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT NOT NULL,
-            email TEXT NOT NULL UNIQUE,
-            password TEXT NOT NULL,
-            created_at TEXT NOT NULL
-        )
-        """
-    )
-    conn.commit()
-    conn.close()
-
-
+#Create user
 def create_user(name, email, password):
-    conn = sqlite3.connect(DB_PATH)
-    cur = conn.cursor()
-    cur.execute(
-        "INSERT INTO users (name, email, password, created_at) VALUES (?, ?, ?, ?)",
-        (name, email.lower(), password, datetime.utcnow().isoformat()),
-    )
-    conn.commit()
-    conn.close()
+    hashed_password = generate_password_hash(password)
 
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO users
+                (name, email, password, created_at)
+                VALUES (%s, %s, %s, %s)
+                """,
+                (
+                    name,
+                    email.lower(),
+                    hashed_password,
+                    datetime.utcnow().isoformat()
+                )
+            )
+        
+#Test database connection    
+def test_db_connection():
+    try:
+        with get_db_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT version();")
+                version = cur.fetchone()
 
+                print("PostgreSQL Connected Successfully!")
+                print(version[0])
+                
+    except Exception as e:
+        print("Database Connection Failed!")
+        print(e)
+
+# Get user
 def get_user_by_email(email):
-    conn = sqlite3.connect(DB_PATH)
-    cur = conn.cursor()
-    cur.execute("SELECT id, name, email, password FROM users WHERE email = ?", (email.lower(),))
-    row = cur.fetchone()
-    conn.close()
-    return row
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id, name, email, password
+                FROM users
+                WHERE email = %s
+                """,
+                (email.lower(),)
+            )
+            return cur.fetchone()
 
-
+#Log Visitor
 def log_visit():
-    conn = sqlite3.connect(DB_PATH)
-    cur = conn.cursor()
-    cur.execute("INSERT INTO visits (visited_at) VALUES (?)", (datetime.utcnow().isoformat(),))
-    conn.commit()
-    conn.close()
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO visits (visited_at)
+                VALUES (%s)
+                """,
+                (datetime.utcnow().isoformat(),)
+            )
 
-
+#Count Visitor
 def get_visit_count():
-    conn = sqlite3.connect(DB_PATH)
-    cur = conn.cursor()
-    cur.execute("SELECT COUNT(*) FROM visits")
-    count = cur.fetchone()[0]
-    conn.close()
-    return count
-
+    with get_db_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) FROM visits")
+            return cur.fetchone()[0]
 
 def allowed_file(filename):
     return "." in filename and filename.rsplit(".", 1)[1].lower() in ALLOWED_EXTENSIONS
+
+@app.route("/css/<path:filename>")
+def public_css(filename):
+    return send_from_directory(
+        os.path.join(BASE_DIR, "public", "css"),
+        filename
+    )
+
+@app.route("/uploads/<filename>")
+def uploaded_file(filename):
+    return send_from_directory(
+        app.config["UPLOAD_FOLDER"],
+        filename
+    )
 
 
 @app.route("/", methods=["GET"])
@@ -128,7 +157,7 @@ def login():
             user = get_user_by_email(email)
             if not user:
                 error = "Account not found. Please create an account first."
-            elif user[3] != password:
+            elif not check_password_hash(user[3], password):
                 error = "Incorrect password."
             else:
                 return redirect(url_for("home"))
@@ -161,7 +190,7 @@ def create_account():
             try:
                 create_user(name, email, password)
                 return redirect(url_for("home"))
-            except sqlite3.IntegrityError:
+            except psycopg.errors.UniqueViolation:
                 error = "This email is already registered. Please login instead."
 
     return render_template(
@@ -219,11 +248,17 @@ def process():
         )
 
     filename = secure_filename(file.filename)
+
     timestamped_name = f"{datetime.utcnow().strftime('%Y%m%d%H%M%S')}_{filename}"
+
     save_path = os.path.join(app.config["UPLOAD_FOLDER"], timestamped_name)
+
     file.save(save_path)
 
-    uploaded_image = url_for("static", filename=f"uploads/{timestamped_name}")
+    uploaded_image = url_for(
+      "uploaded_file",
+       filename=timestamped_name
+)
 
     return render_template(
         "index.html",
@@ -237,7 +272,7 @@ def process():
 
 
 os.makedirs(UPLOAD_FOLDER, exist_ok=True)
-init_db()
 
 if __name__ == "__main__":
+    test_db_connection()
     app.run(debug=True)

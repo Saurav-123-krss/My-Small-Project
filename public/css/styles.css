@@ -30,10 +30,11 @@ body {
     backdrop-filter: blur(6px);
 }
 
-.logo img {
-    width: 20px;
-    height: 20px;
+.navbar .logo img {
+    width: 60px !important;
+    height: 60px !important;
     object-fit: contain;
+    display: block;
 }
 
 
